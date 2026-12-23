@@ -1,6 +1,25 @@
 # Detection histories and covariates, with the three model formulas turned into
 # design matrices.
 
+# The data as plain matrices of numbers, for the inner loops of the likelihood.
+# Row i + (j - 1)n of `y` and `V` is visit j to site i.
+struct FlatData
+    n::Int                  # sites
+    J::Int                  # visits
+    y::Matrix{Int}          # sites*visits × species, -1 where there was no visit
+    V::Matrix{Float64}      # sites*visits × p_det
+    first::Vector{Int}      # the two species of each pair
+    second::Vector{Int}
+    states::Matrix{Int}     # 0/1, as `occupancy_states`
+    detected::Matrix{Int}   # 0/1, sites × species
+end
+
+function _flat(y, V, pairs, states, detected)
+    n, J, S = size(y)
+    return FlatData(n, J, reshape([ismissing(v) ? -1 : Int(v) for v in y], n * J, S), reshape(V, n * J, size(V, 3)),
+                    first.(pairs), last.(pairs), Matrix{Int}(states), Matrix{Int}(detected))
+end
+
 """
     OccupancyData(detections; species, sites, visits=(;),
                   occupancy=@formula(ψ ~ 1), interaction=@formula(ψψ ~ 1),
@@ -45,6 +64,7 @@ struct OccupancyData
     states::BitMatrix                       # the 2^S joint presence states
     detected::BitMatrix                     # sites × species: detected at least once
     scaling::Dict{Symbol,Tuple{Float64,Float64}}   # column => (mean, sd) applied by `scale`
+    flat::FlatData                          # what the likelihood reads
 end
 
 function OccupancyData(detections; species=nothing, sites=nothing, visits=(;),
@@ -73,7 +93,8 @@ function OccupancyData(detections; species=nothing, sites=nothing, visits=(;),
     V = reshape(Vl, n, J, size(Vl, 2))
     detected = BitMatrix([any(v -> !ismissing(v) && v > 0, view(y, i, :, s)) for i in 1:n, s in 1:S])
     return OccupancyData(y, names_, site_tbl, X, W, V, xn, wn, vn,
-                         (; occupancy, interaction, detection), pairs, occupancy_states(S), detected, scaling)
+                         (; occupancy, interaction, detection), pairs, occupancy_states(S), detected, scaling,
+                         _flat(y, V, pairs, occupancy_states(S), detected))
 end
 
 function _apply_scaling(tbl, scaling)

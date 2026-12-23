@@ -37,6 +37,32 @@ function rota_model(d::OccupancyData; prior_sd=2.0)
     return _rota_marginal(d, nb, ng, na, p.occupancy, p.interaction, p.detection)
 end
 
+# The presence vector of site i, given the natural parameters of every site:
+# `MultivariateBernoulli(F1[i, :], F2[i, :], pairs, states)` without building it
+struct SiteStates{T<:Real} <: DiscreteMultivariateDistribution
+    F1::Matrix{T}
+    F2::Matrix{T}
+    flat::FlatData
+    i::Int
+end
+Base.length(d::SiteStates) = size(d.F1, 2)
+Base.eltype(::Type{<:SiteStates}) = Bool
+
+function Distributions._logpdf(d::SiteStates, z::AbstractVector)
+    θ = [_state_logit(d.F1, d.F2, d.flat, d.i, k) for k in axes(d.flat.states, 1)]
+    k = 1
+    for s in eachindex(z)
+        z[s] == 1 && (k += 2^(s - 1))
+    end
+    return θ[k] - logsumexp(θ)
+end
+
+function Distributions._rand!(rng::AbstractRNG, d::SiteStates, z::AbstractVector)
+    k = _draw_state(rng, [_state_logit(d.F1, d.F2, d.flat, d.i, k) for k in axes(d.flat.states, 1)])
+    z .= view(d.flat.states, k, :) .== 1
+    return z
+end
+
 @model function _rota_latent(d, nb, ng, na, so, si, sp)
     b ~ filldist(Normal(0, so), nb)
     if ng > 0
@@ -45,12 +71,12 @@ end
         g = zeros(0)
     end
     a ~ filldist(Normal(0, sp), na)
-    S, P = nspecies(d), length(d.pairs)
+    n, S, P = d.flat.n, size(d.flat.states, 2), length(d.flat.first)
     F1 = d.X * reshape(b, size(d.X, 2), S)
-    F2 = ng > 0 ? d.W * reshape(g, size(d.W, 2), P) : zeros(eltype(F1), nsites(d), P)
-    z = Vector{Vector{Bool}}(undef, nsites(d))
-    for i in 1:nsites(d)
-        z[i] ~ MultivariateBernoulli(F1[i, :], F2[i, :], d.pairs, d.states)
+    F2 = ng > 0 ? d.W * reshape(g, size(d.W, 2), P) : zeros(eltype(F1), n, P)
+    z = Vector{Vector{Bool}}(undef, n)
+    for i in 1:n
+        z[i] ~ SiteStates(F1, F2, d.flat, i)
     end
     @addlogprob! detection_loglik(d, a, z)
 end
@@ -70,28 +96,33 @@ function PracticalBayes.gibbs_step(rng, k::LatentStates, names, c::ModelConditio
     names == (:z,) || error("LatentStates owns block :z, got $names")
     d = k.data
     F1, F2, A = _unpack(d, c.values.b, _g(c, d), c.values.a)
-    S, K = nspecies(d), size(d.states, 1)
-    w = zeros(K)
-    ℓ1 = zeros(S)
-    z = map(1:nsites(d)) do i
-        for s in 1:S
-            ℓ1[s] = _detection_loglik(d, A, i, s)
-        end
-        f1, f2 = view(F1, i, :), view(F2, i, :)
-        for kk in 1:K
-            w[kk] = _state_logit(f1, f2, d.pairs, d.states, kk)
-            for s in 1:S
-                if d.states[kk, s]
-                    w[kk] += ℓ1[s]
-                elseif d.detected[i, s]
-                    w[kk] = -Inf
-                    break
-                end
-            end
-        end
-        Vector{Bool}(d.states[_draw_state(rng, w), :])
+    w = zeros(size(d.states, 1))
+    ℓ1 = zeros(nspecies(d))
+    z = Vector{Vector{Bool}}(undef, nsites(d))
+    for i in 1:nsites(d)
+        _site_logweights!(w, ℓ1, d, F1, F2, A, i)
+        z[i] = Vector{Bool}(d.states[_draw_state(rng, w), :])
     end
     return (; z)
+end
+
+# Log weight of each joint state at site i given its detections (`ℓ1` is workspace)
+function _site_logweights!(w, ℓ1, d, F1, F2, A, i)
+    for s in eachindex(ℓ1)
+        ℓ1[s] = _detection_loglik(d, A, i, s)
+    end
+    for k in eachindex(w)
+        w[k] = _state_logit(F1, F2, d.flat, i, k)
+        for s in eachindex(ℓ1)
+            if d.flat.states[k, s] == 1
+                w[k] += ℓ1[s]
+            elseif d.flat.detected[i, s] == 1
+                w[k] = -Inf
+                break
+            end
+        end
+    end
+    return nothing
 end
 
 _g(c, d) = hasproperty(c.values, :g) ? c.values.g : zeros(size(d.W, 2) * length(d.pairs))

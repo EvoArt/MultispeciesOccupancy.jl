@@ -1,6 +1,6 @@
 name = "MultispeciesOccupancy"
 uuid = "31d73cd6-f1cc-4a25-8fbd-b600c4a11298"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Arthur Newbury"]
 
 [deps]

@@ -72,6 +72,18 @@ end
     return θ
 end
 
+# the same for site i, from the natural parameters of every site
+@inline function _state_logit(F1::AbstractMatrix, F2, f, i, k)
+    θ = zero(promote_type(eltype(F1), eltype(F2)))
+    for s in axes(F1, 2)
+        f.states[k, s] == 1 && (θ += F1[i, s])
+    end
+    for q in axes(F2, 2)
+        (f.states[k, f.first[q]] == 1 && f.states[k, f.second[q]] == 1) && (θ += F2[i, q])
+    end
+    return θ
+end
+
 _state_logits(d::MultivariateBernoulli) = [_state_logit(d.f1, d.f2, d.pairs, d.states, k) for k in axes(d.states, 1)]
 
 function Distributions._logpdf(d::MultivariateBernoulli, z::AbstractVector)
@@ -108,23 +120,25 @@ end
 
 # Natural parameters and detection log-odds from coefficient vectors
 function _unpack(d, b, g, a)
-    S, P = length(d.species), length(d.pairs)
+    S, P = size(d.flat.states, 2), length(d.flat.first)
     B = reshape(b, size(d.X, 2), S)
     G = reshape(g, size(d.W, 2), P)
-    A = reshape(a, size(d.V, 3), S)
+    A = reshape(a, size(d.flat.V, 2), S)
     return d.X * B, d.W * G, A
 end
 
 # log P(y_i,s | z_s = 1): Bernoulli detections at the site's visits
 function _detection_loglik(d, A, i, s)
+    f = d.flat
     T = eltype(A)
     ℓ = zero(T)
-    for j in axes(d.y, 2)
-        yij = d.y[i, j, s]
-        ismissing(yij) && continue
+    for j in 1:f.J
+        r = i + (j - 1) * f.n
+        yij = f.y[r, s]
+        yij < 0 && continue
         η = zero(T)
-        for c in axes(d.V, 3)
-            η += d.V[i, j, c] * A[c, s]
+        for c in axes(f.V, 2)
+            η += f.V[r, c] * A[c, s]
         end
         ℓ += yij > 0 ? -log1pexp(-η) : -log1pexp(η)
     end
@@ -143,23 +157,22 @@ PracticalBayes model with `@addlogprob!`, or through [`rota_model`](@ref).
 function marginal_loglik(d, b, g, a)
     F1, F2, A = _unpack(d, b, g, a)
     T = promote_type(eltype(F1), eltype(F2), eltype(A))
-    S, K = length(d.species), size(d.states, 1)
+    K, S = size(d.flat.states)
     θ = Vector{T}(undef, K)
     w = Vector{T}(undef, K)
     ℓ1 = Vector{T}(undef, S)
     total = zero(T)
-    for i in axes(d.y, 1)
+    for i in 1:d.flat.n
         for s in 1:S
             ℓ1[s] = _detection_loglik(d, A, i, s)
         end
-        f1, f2 = view(F1, i, :), view(F2, i, :)
         for k in 1:K
-            θ[k] = _state_logit(f1, f2, d.pairs, d.states, k)
+            θ[k] = _state_logit(F1, F2, d.flat, i, k)
             obs = zero(T)
             for s in 1:S
-                if d.states[k, s]
+                if d.flat.states[k, s] == 1
                     obs += ℓ1[s]
-                elseif d.detected[i, s]
+                elseif d.flat.detected[i, s] == 1
                     obs = T(-Inf)
                     break
                 end
@@ -179,16 +192,15 @@ site) under the occupancy part of the model: `Σᵢ log P(zᵢ | b, g)`. With `z
 this is all that `b` and `g` depend on, so it is the target of their Gibbs block.
 """
 function occupancy_loglik(d, b, g, z)
-    S, P = length(d.species), length(d.pairs)
+    S, P = size(d.flat.states, 2), length(d.flat.first)
     F1 = d.X * reshape(b, size(d.X, 2), S)
     F2 = d.W * reshape(g, size(d.W, 2), P)
     T = promote_type(eltype(F1), eltype(F2))
-    θ = Vector{T}(undef, size(d.states, 1))
+    θ = Vector{T}(undef, size(d.flat.states, 1))
     total = zero(T)
-    for i in axes(d.y, 1)
-        f1, f2 = view(F1, i, :), view(F2, i, :)
-        for k in axes(d.states, 1)
-            θ[k] = _state_logit(f1, f2, d.pairs, d.states, k)
+    for i in 1:d.flat.n
+        for k in axes(d.flat.states, 1)
+            θ[k] = _state_logit(F1, F2, d.flat, i, k)
         end
         kz = 1 + sum(Int(Bool(z[i][s])) << (s - 1) for s in 1:S)
         total += θ[kz] - logsumexp(θ)
@@ -204,12 +216,12 @@ at the visits to sites where each species is present. Zero likelihood (`-Inf`) i
 species was detected where `z` says it is absent.
 """
 function detection_loglik(d, a, z)
-    A = reshape(a, size(d.V, 3), length(d.species))
+    A = reshape(a, size(d.flat.V, 2), size(d.flat.states, 2))
     total = zero(eltype(A))
-    for i in axes(d.y, 1), s in eachindex(d.species)
+    for i in 1:d.flat.n, s in axes(d.flat.states, 2)
         if z[i][s]
             total += _detection_loglik(d, A, i, s)
-        elseif d.detected[i, s]
+        elseif d.flat.detected[i, s] == 1
             return oftype(total, -Inf)
         end
     end
